@@ -127,19 +127,19 @@ dependencies = [
 
 [[package]]
 name = "atrium-api"
-version = "0.25.8"
+version = "0.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e04c38c6bfc922a7950a13ad52f8d21bee77020b90e822364c7ec8625c4cd403"
+checksum = "18aa39111af7d91ef18f3c37ca2377b392ac9319c7471c25f9f0b51afa1518a3"
 dependencies = [
  "atrium-common",
  "atrium-xrpc",
+ "base64",
  "chrono",
  "http",
  "ipld-core",
  "langtag",
  "regex",
  "serde",
- "serde_bytes",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
@@ -177,9 +177,9 @@ dependencies = [
 
 [[package]]
 name = "atrium-repo"
-version = "0.1.8"
+version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db6727246cd65a5614ef7a5e1ddc17fac1a0da971863422d43146441529e6a36"
+checksum = "176889f34207f8d3ffe3a48a85f334e31062290aa97e22a07bbe4f28dbab6cd8"
 dependencies = [
  "async-stream",
  "atrium-api",
