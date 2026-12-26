@@ -9,9 +9,11 @@ exclude = ["rust-worker"]
 resolver = "2"
 
 [workspace.dependencies]
-atrium-repo = "0.1.8"
+# >= 0.3.0: earlier versions drop existing MST entries when an insert splits a
+# subtree (#39). 0.3.0 needs atrium-api 0.27, so the two move together.
+atrium-repo = "0.3.0"
 atrium-crypto = "0.1.3"
-atrium-api = "0.25.8"
+atrium-api = "0.27.0"
 cid = "0.11"
 sha2 = "0.10"
 serde = { version = "1", features = ["derive"] }

@@ -44,7 +44,7 @@ cid = "0.11"
 # base32/base64 for opaque sign-in tokens and the approval challenge.
 data-encoding = "2"
 atrium-crypto = "0.1.3"
-atrium-api = "0.25.8"
+atrium-api = "0.27.0"
 rand = "0.8"
 tokio = { version = "1", features = ["sync"] }
 
