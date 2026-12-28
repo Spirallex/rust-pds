@@ -400,6 +400,11 @@ impl PdsDurableObject {
                 let store = self.store()?;
                 h::get_session(&store, bearer.as_deref(), &self.jwt_secret()?).await
             }
+            "/xrpc/com.atproto.server.refreshSession" => {
+                let bearer = bearer(&req)?;
+                let store = self.store()?;
+                h::refresh_session(&store, bearer.as_deref(), &self.jwt_secret()?).await
+            }
             "/xrpc/app.bsky.actor.getPreferences" => {
                 let bearer = bearer(&req)?;
                 let store = self.store()?;

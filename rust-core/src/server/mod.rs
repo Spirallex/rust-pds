@@ -43,8 +43,8 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use tokio::net::TcpListener;
 
-use crate::auth::jwt::{decode_jwt, encode_access_jwt, encode_refresh_jwt, verify_password};
-use crate::error::CoreError;
+use crate::auth::jwt::{encode_access_jwt, encode_refresh_jwt, verify_password};
+use crate::auth::session::{session_did, SessionError, REFRESH_SCOPE};
 use crate::storage::StorageBackend;
 
 /// Cap on a request body we'll buffer. Session inputs are tiny JSON objects;
@@ -247,37 +247,19 @@ fn authed_did(
     secret: &[u8],
     want_scope: &str,
 ) -> Result<String, Response<Full<Bytes>>> {
-    if secret.is_empty() {
-        return Err(xrpc_error(
-            StatusCode::UNAUTHORIZED,
-            "AuthenticationRequired",
-            "sessions are not enabled on this server",
-        ));
-    }
     let token = auth_header
         .as_deref()
-        .and_then(|h| h.strip_prefix("Bearer "))
-        .ok_or_else(|| {
-            xrpc_error(
-                StatusCode::UNAUTHORIZED,
-                "AuthenticationRequired",
-                "missing bearer token",
-            )
-        })?;
-    let claims = decode_jwt(token, secret).map_err(|e| match e {
-        CoreError::ExpiredToken => {
-            xrpc_error(StatusCode::BAD_REQUEST, "ExpiredToken", "token has expired")
-        }
-        _ => xrpc_error(StatusCode::BAD_REQUEST, "InvalidToken", "invalid token"),
-    })?;
-    if claims.scope != want_scope {
-        return Err(xrpc_error(
-            StatusCode::BAD_REQUEST,
-            "InvalidToken",
-            "token has the wrong scope",
-        ));
-    }
-    Ok(claims.sub)
+        .and_then(|h| h.strip_prefix("Bearer "));
+    session_did(token, secret, want_scope).map_err(session_error)
+}
+
+/// The XRPC response for a refused session request.
+fn session_error(e: SessionError) -> Response<Full<Bytes>> {
+    xrpc_error(
+        StatusCode::from_u16(e.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+        e.error,
+        e.message,
+    )
 }
 
 /// POST com.atproto.server.createSession — verify handle + password, issue JWTs.
@@ -365,21 +347,13 @@ async fn get_session(state: &AppState, auth_header: Option<String>) -> Response<
 
 /// POST com.atproto.server.refreshSession — validate a refresh token, reissue.
 async fn refresh_session(state: &AppState, auth_header: Option<String>) -> Response<Full<Bytes>> {
-    let did = match authed_did(
-        &auth_header,
-        &state.config.jwt_secret,
-        "com.atproto.refresh",
-    ) {
+    let did = match authed_did(&auth_header, &state.config.jwt_secret, REFRESH_SCOPE) {
         Ok(did) => did,
         Err(resp) => return resp,
     };
     match state.store.get_handle_by_did(&did).await {
         Ok(Some(handle)) => session_response(state, &did, &handle),
-        Ok(None) => xrpc_error(
-            StatusCode::BAD_REQUEST,
-            "AccountTakedown",
-            "account is deactivated or taken down",
-        ),
+        Ok(None) => session_error(SessionError::ACCOUNT_UNAVAILABLE),
         Err(_) => xrpc_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "InternalError",
