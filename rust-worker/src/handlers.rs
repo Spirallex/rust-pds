@@ -551,6 +551,70 @@ pub async fn get_session(
     }))
 }
 
+/// `POST /xrpc/com.atproto.server.refreshSession` — refresh JWT → new pair.
+///
+/// Clients (the Bluesky app, Phantom) call this once the two-hour access token
+/// expires; without it every session on this PDS stops being able to write a
+/// few hours after sign-in. The token check is stelyph-core's, the same one
+/// the hyper server uses, so both builds accept and refuse the same tokens.
+/// Sessions are stateless, so nothing is revoked: like the hyper server, an
+/// older refresh token keeps working until its own expiry.
+pub async fn refresh_session(
+    store: &DoStore,
+    bearer: Option<&str>,
+    jwt_secret: &[u8],
+) -> Result<Response> {
+    use stelyph_core::auth::session::{session_did, REFRESH_SCOPE};
+
+    let did = match session_did(bearer, jwt_secret, REFRESH_SCOPE) {
+        Ok(did) => did,
+        Err(e) => return session_err(e),
+    };
+    // Only an active account has a handle here (deactivated and taken-down
+    // rows are filtered out), and on the shared host's object, or the wrong
+    // account's, there is no such row at all.
+    let handle = store
+        .get_handle_by_did(&did)
+        .await
+        .map_err(|e| Error::RustError(format!("handle lookup: {e}")))?;
+    match refreshed_session(&did, handle, jwt_secret, now_unix()) {
+        Ok(body) => Response::from_json(&body),
+        Err(e) => session_err(e),
+    }
+}
+
+/// The refreshSession body for a validated `did`: the same shape createSession
+/// returns. Kept free of the Durable Object so host tests can reach it.
+pub(crate) fn refreshed_session(
+    did: &str,
+    handle: Option<String>,
+    jwt_secret: &[u8],
+    now: u64,
+) -> std::result::Result<serde_json::Value, stelyph_core::auth::session::SessionError> {
+    use stelyph_core::auth::jwt::{encode_access_jwt_at, encode_refresh_jwt_at};
+    use stelyph_core::auth::session::SessionError;
+
+    let handle = handle.ok_or(SessionError::ACCOUNT_UNAVAILABLE)?;
+    let (Ok(access), Ok(refresh)) = (
+        encode_access_jwt_at(did, jwt_secret, now),
+        encode_refresh_jwt_at(did, jwt_secret, now),
+    ) else {
+        return Err(SessionError::TOKEN_ISSUE_FAILED);
+    };
+    Ok(serde_json::json!({
+        "did": did,
+        "handle": handle,
+        "accessJwt": access,
+        "refreshJwt": refresh,
+        "active": true,
+    }))
+}
+
+/// The XRPC response for a refused session request.
+fn session_err(e: stelyph_core::auth::session::SessionError) -> Result<Response> {
+    xrpc_err(e.status, e.error, e.message)
+}
+
 /// Proxy an `app.bsky.*` or `chat.bsky.*` request to the service that serves it.
 ///
 /// These are AppView methods, not PDS methods — the PDS's job is to forward them
@@ -1698,4 +1762,105 @@ pub async fn proxy_own_appview(appview_url: &str, nsid: &str, query: &str) -> Re
     let mut resp = Response::from_bytes(body)?.with_status(status);
     resp.headers_mut().set("content-type", &ctype)?;
     Ok(resp)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::refreshed_session;
+    use stelyph_core::auth::jwt::{
+        current_unix, decode_jwt, encode_access_jwt_at, encode_refresh_jwt_at,
+    };
+    use stelyph_core::auth::session::{session_did, SessionError, ACCESS_SCOPE, REFRESH_SCOPE};
+
+    const SECRET: &[u8] = b"test-jwt-secret-for-unit-tests";
+    const DID: &str = "did:plc:alice";
+    const HANDLE: &str = "alice.pds.spirallex.com";
+
+    /// `refresh_session` without the Durable Object: the same two steps in the
+    /// same order, with `account` standing in for the DO's handle lookup.
+    fn refresh(
+        bearer: Option<&str>,
+        account: Option<(&str, &str)>,
+    ) -> Result<serde_json::Value, SessionError> {
+        let did = session_did(bearer, SECRET, REFRESH_SCOPE)?;
+        let handle = account
+            .filter(|(d, _)| *d == did)
+            .map(|(_, h)| h.to_string());
+        refreshed_session(&did, handle, SECRET, current_unix())
+    }
+
+    fn alice() -> Option<(&'static str, &'static str)> {
+        Some((DID, HANDLE))
+    }
+
+    #[test]
+    fn valid_refresh_returns_a_new_create_session_shaped_pair() {
+        let refresh_jwt = encode_refresh_jwt_at(DID, SECRET, current_unix()).unwrap();
+        let body = refresh(Some(&refresh_jwt), alice()).unwrap();
+
+        assert_eq!(body["did"], DID);
+        assert_eq!(body["handle"], HANDLE);
+        assert_eq!(body["active"], true);
+        let access = decode_jwt(body["accessJwt"].as_str().unwrap(), SECRET).unwrap();
+        assert_eq!(
+            (access.sub.as_str(), access.scope.as_str()),
+            (DID, ACCESS_SCOPE)
+        );
+        let next = body["refreshJwt"].as_str().unwrap();
+        assert_ne!(next, refresh_jwt, "the refresh token is rotated");
+        let next_claims = decode_jwt(next, SECRET).unwrap();
+        assert_eq!(next_claims.scope, REFRESH_SCOPE);
+        // The rotated token works in turn.
+        assert!(refresh(Some(next), alice()).is_ok());
+    }
+
+    /// Sessions are stateless, as on the hyper server: nothing records that a
+    /// refresh token was spent, so an old one keeps working until its `exp`.
+    #[test]
+    fn reused_old_refresh_token_still_refreshes_until_it_expires() {
+        let old = encode_refresh_jwt_at(DID, SECRET, current_unix() - 86_400).unwrap();
+        let first = refresh(Some(&old), alice()).unwrap();
+        assert!(first["refreshJwt"].as_str().is_some());
+        let again = refresh(Some(&old), alice()).unwrap();
+        assert_eq!(again["did"], DID);
+    }
+
+    #[test]
+    fn access_token_is_refused_as_a_refresh_token() {
+        let access = encode_access_jwt_at(DID, SECRET, current_unix()).unwrap();
+        let e = refresh(Some(&access), alice()).unwrap_err();
+        assert_eq!((e.status, e.error), (400, "InvalidToken"));
+    }
+
+    #[test]
+    fn expired_refresh_token_is_refused_as_expired() {
+        // 90-day lifetime, issued 91 days ago.
+        let stale = encode_refresh_jwt_at(DID, SECRET, current_unix() - 91 * 86_400).unwrap();
+        let e = refresh(Some(&stale), alice()).unwrap_err();
+        assert_eq!((e.status, e.error), (400, "ExpiredToken"));
+    }
+
+    #[test]
+    fn missing_bearer_is_authentication_required() {
+        let e = refresh(None, alice()).unwrap_err();
+        assert_eq!((e.status, e.error), (401, "AuthenticationRequired"));
+    }
+
+    #[test]
+    fn forged_refresh_token_is_invalid() {
+        let forged = encode_refresh_jwt_at(DID, b"not-this-pds", current_unix()).unwrap();
+        let e = refresh(Some(&forged), alice()).unwrap_err();
+        assert_eq!((e.status, e.error), (400, "InvalidToken"));
+    }
+
+    /// A genuine token whose account is not on this object (deleted, taken
+    /// down, or a shared-host fallback) is a 4xx, never a 404 or 5xx.
+    #[test]
+    fn genuine_token_for_an_absent_account_is_account_takedown() {
+        let refresh_jwt = encode_refresh_jwt_at(DID, SECRET, current_unix()).unwrap();
+        let e = refresh(Some(&refresh_jwt), None).unwrap_err();
+        assert_eq!((e.status, e.error), (400, "AccountTakedown"));
+        let e = refresh(Some(&refresh_jwt), Some(("did:plc:bob", "bob.x"))).unwrap_err();
+        assert_eq!((e.status, e.error), (400, "AccountTakedown"));
+    }
 }

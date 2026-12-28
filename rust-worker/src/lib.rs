@@ -283,32 +283,13 @@ async fn dispatch(req: HttpRequest, env: Env, _ctx: Context) -> Result<HttpRespo
         None
     };
 
-    // Authenticated per-account endpoints (getSession, get/putPreferences) carry
-    // no repo param — the account is the bearer token's `sub`. On the shared host
+    // Authenticated per-account endpoints (getSession, refreshSession,
+    // get/putPreferences) carry no repo param — the account is the bearer token's `sub`. On the shared host
     // decode the DID from the token (for routing only; the DO re-verifies the
     // token, so an unverified DID just routes a bad token to a DO that rejects
     // it) and resolve it to the account's hostname.
     if host == zone_suffix {
-        let auth_route = path.split('?').next().unwrap_or("");
-        let is_auth = matches!(
-            auth_route,
-            "/xrpc/com.atproto.server.getSession"
-                | "/xrpc/app.bsky.actor.getPreferences"
-                | "/xrpc/app.bsky.actor.putPreferences"
-                // A repo write names its repo in the body, but the body is not
-                // trusted for routing: the token's `sub` decides which DO it
-                // reaches, and the DO re-checks that `repo` matches.
-                | "/xrpc/com.atproto.repo.createRecord"
-                // An upload names no account at all -- its body is raw bytes --
-                // so the token is the only thing that can say whose blob it is.
-                | "/xrpc/com.atproto.repo.uploadBlob"
-                // Same reasoning as createRecord: the token picks the DO, and
-                // the handler rejects a `repo` that disagrees with it.
-                | "/xrpc/com.atproto.repo.putRecord"
-                | "/xrpc/com.atproto.repo.deleteRecord"
-                | "/xrpc/com.atproto.repo.applyWrites"
-        ) || auth_route.starts_with("/xrpc/app.bsky.")
-            || auth_route.starts_with("/xrpc/chat.bsky.");
+        let is_auth = routes_by_bearer(path.split('?').next().unwrap_or(""));
         if is_auth {
             if let Some(did) = bearer.as_deref().and_then(jwt_sub) {
                 if let Some(h) = session_target(&env, &did, &zone_suffix).await {
@@ -395,6 +376,36 @@ async fn dispatch(req: HttpRequest, env: Env, _ctx: Context) -> Result<HttpRespo
     let forwarded = Request::new_with_init(&url, &init)?;
     let resp = stub.fetch_with_request(forwarded).await?;
     resp.try_into()
+}
+
+/// Whether a request to the shared host reaches its account by the bearer
+/// token's `sub` rather than by a param or the body.
+///
+/// These methods name no account anywhere the router may trust, so without the
+/// token they would land on the shared host's own object, which holds no
+/// account, and fail for every user.
+fn routes_by_bearer(route: &str) -> bool {
+    matches!(
+        route,
+        "/xrpc/com.atproto.server.getSession"
+            // A refresh token carries the same `sub`; the DO verifies it.
+            | "/xrpc/com.atproto.server.refreshSession"
+            | "/xrpc/app.bsky.actor.getPreferences"
+            | "/xrpc/app.bsky.actor.putPreferences"
+            // A repo write names its repo in the body, but the body is not
+            // trusted for routing: the token's `sub` decides which DO it
+            // reaches, and the DO re-checks that `repo` matches.
+            | "/xrpc/com.atproto.repo.createRecord"
+            // An upload names no account at all -- its body is raw bytes --
+            // so the token is the only thing that can say whose blob it is.
+            | "/xrpc/com.atproto.repo.uploadBlob"
+            // Same reasoning as createRecord: the token picks the DO, and
+            // the handler rejects a `repo` that disagrees with it.
+            | "/xrpc/com.atproto.repo.putRecord"
+            | "/xrpc/com.atproto.repo.deleteRecord"
+            | "/xrpc/com.atproto.repo.applyWrites"
+    ) || route.starts_with("/xrpc/app.bsky.")
+        || route.starts_with("/xrpc/chat.bsky.")
 }
 
 /// The `sub` (DID) from a JWT payload, WITHOUT verifying the signature.
@@ -1029,6 +1040,19 @@ mod tests {
             query_param("a=trailing%", "a").as_deref(),
             Some("trailing%")
         );
+    }
+
+    /// refreshSession carries no account but its token, like getSession. On
+    /// the shared host it must follow the token's `sub`, or every refresh lands
+    /// on the shared object, which holds no account, and is refused.
+    #[test]
+    fn refresh_session_routes_by_the_token_like_get_session() {
+        assert!(routes_by_bearer("/xrpc/com.atproto.server.refreshSession"));
+        assert!(routes_by_bearer("/xrpc/com.atproto.server.getSession"));
+        // createSession routes by its body's `identifier` instead, and public
+        // reads by their params.
+        assert!(!routes_by_bearer("/xrpc/com.atproto.server.createSession"));
+        assert!(!routes_by_bearer("/xrpc/com.atproto.repo.getRecord"));
     }
 
     use super::resolve_handle_target;

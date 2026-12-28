@@ -3,3 +3,4 @@
 
 pub mod jwt;
 pub mod service_auth;
+pub mod session;
