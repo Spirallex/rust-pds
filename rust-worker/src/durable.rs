@@ -79,6 +79,10 @@ const BLOBS_BINDING: &str = "BLOBS";
 /// place the DO learns which PDS it is serving.
 const HOST_HEADER: &str = "X-Stelyph-Host";
 
+/// How long a write waits for the sequencer to take its commit before
+/// answering the client anyway. A healthy `/enqueue` returns in milliseconds.
+const ENQUEUE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 #[durable_object]
 pub struct PdsDurableObject {
     state: State,
@@ -583,8 +587,26 @@ impl PdsDurableObject {
             "ops": ops,
             "too_big": body.too_big,
         });
-        crate::call_do(&stub, "/enqueue", payload).await?;
-        Ok(())
+        // Bounded. The commit is already durable when this runs, and every
+        // caller answers the client whatever happens here (a failure is only
+        // logged), so an unanswered `/enqueue` must not hold the client's write
+        // open. Before the sequencer handled socket closes, a subscriber
+        // disconnecting mid-enqueue reset its Wasm instance and this await
+        // never settled -- the client's putRecord hung for minutes. A late
+        // timeout costs at most a firehose frame, which a relay recovers by
+        // resyncing the repo; a hung write costs the user a stuck app.
+        let enqueue = std::pin::pin!(crate::call_do(&stub, "/enqueue", payload));
+        let timeout = std::pin::pin!(Delay::from(ENQUEUE_TIMEOUT));
+        match futures_util::future::select(enqueue, timeout).await {
+            futures_util::future::Either::Left((result, _)) => {
+                result?;
+                Ok(())
+            }
+            futures_util::future::Either::Right(_) => Err(Error::RustError(format!(
+                "sequencer /enqueue gave no answer within {}s",
+                ENQUEUE_TIMEOUT.as_secs()
+            ))),
+        }
     }
 
     /// URL of this deployment's own appview, if it runs one.

@@ -115,6 +115,50 @@ impl DurableObject for SequencerDurableObject {
             Err(e) => Response::error(format!("sequencer error: {e}"), 500),
         }
     }
+
+    // The three hibernation callbacks below MUST exist. The `worker` crate's
+    // defaults are `unimplemented!()`, so without them every firehose
+    // subscriber that disconnects panics this DO's Wasm instance. The runtime
+    // then reinitialises it and any request in flight -- an `/enqueue` from an
+    // account DO, hence a client's putRecord -- never gets a response and hangs
+    // until the client gives up. That is how a sign-up stuck on "Setting up..."
+    // was traced here (2026-12-29: 175 such panics in 3 days).
+
+    /// A subscriber closed its socket. Complete the close handshake; the runtime
+    /// then drops it from `get_websockets`. Codes 1005/1006 are reserved and may
+    /// not be sent, so answer those with a normal closure.
+    async fn websocket_close(
+        &self,
+        ws: WebSocket,
+        code: usize,
+        _reason: String,
+        _was_clean: bool,
+    ) -> Result<()> {
+        let code = reciprocal_close_code(code);
+        // No reason echoed: the peer's may exceed the 123-byte limit, which
+        // would make the close throw. The peer may also already be gone; a
+        // failed reciprocal close loses nothing.
+        let _ = ws.close(Some(code), None::<&str>);
+        Ok(())
+    }
+
+    /// A socket errored. Close it; the subscriber reconnects with its cursor
+    /// and backfills from `firehose_log`, so nothing is lost.
+    async fn websocket_error(&self, ws: WebSocket, error: Error) -> Result<()> {
+        console_warn!("firehose subscriber socket error: {error}");
+        let _ = ws.close(Some(1011), Some("socket error"));
+        Ok(())
+    }
+
+    /// `subscribeRepos` is server-to-client only; a subscriber has nothing to
+    /// say. Ignore anything it sends rather than panic.
+    async fn websocket_message(
+        &self,
+        _ws: WebSocket,
+        _message: WebSocketIncomingMessage,
+    ) -> Result<()> {
+        Ok(())
+    }
 }
 
 impl SequencerDurableObject {
@@ -315,10 +359,39 @@ impl SequencerDurableObject {
     }
 }
 
+/// The close code to answer a subscriber's close with: its own, unless that is
+/// one a peer may not send (1005/1006/1015 are reserved for reporting, others
+/// are out of range), in which case a normal closure.
+fn reciprocal_close_code(code: usize) -> u16 {
+    u16::try_from(code)
+        .ok()
+        .filter(|c| matches!(c, 1000..=1003 | 1007..=1014 | 3000..=4999))
+        .unwrap_or(1000)
+}
+
 fn now_iso() -> String {
     let ms = worker::Date::now().as_millis();
     js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64))
         .to_iso_string()
         .as_string()
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::reciprocal_close_code;
+
+    #[test]
+    fn close_code_echoes_sendable_codes() {
+        for c in [1000, 1001, 1002, 1003, 1007, 1011, 1014, 3000, 4999] {
+            assert_eq!(reciprocal_close_code(c), c as u16);
+        }
+    }
+
+    #[test]
+    fn close_code_replaces_reserved_and_out_of_range() {
+        for c in [0, 999, 1004, 1005, 1006, 1015, 2000, 2999, 5000, 70_000] {
+            assert_eq!(reciprocal_close_code(c), 1000);
+        }
+    }
 }
